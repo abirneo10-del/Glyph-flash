@@ -1,0 +1,6 @@
+{
+  "name": "BeatFlash",
+  "description": "Audio-reactive camera flashlight app that analyzes system audio bass FFT energy and pulses the torch in sync with the beat.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

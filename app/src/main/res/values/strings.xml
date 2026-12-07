@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">BeatFlash</string>
+    <string name="tagline">SYSTEM AUDIO BASS TORCH SYNC</string>
+    <string name="action_start">Start BeatSync</string>
+    <string name="action_stop">Stop BeatSync</string>
+    <string name="action_test_flash">Test Torch</string>
+    <string name="status_ready">Ready — Play music and tap Start</string>
+    <string name="status_listening">Listening to system audio • Bass locked</string>
+    <string name="status_permissions_needed">Camera &amp; Audio permissions required to capture FFT &amp; control torch</string>
+    <string name="status_permissions_denied">Permissions denied. Enable Camera &amp; Microphone in App Settings.</string>
+    <string name="status_no_flash">No camera flash detected — running visual strobe mode</string>
+    <string name="status_visualizer_error">Unable to attach Visualizer(0). Try playing audio or granting mic access.</string>
+    <string name="label_sensitivity">Beat Sensitivity</string>
+    <string name="label_bass_energy">BASS ENERGY</string>
+    <string name="label_beats_count">BEATS</string>
+    <string name="label_torch_state">TORCH</string>
+    <string name="torch_on">FLASHING</string>
+    <string name="torch_off">STANDBY</string>
+    <string name="torch_unavailable">NO LED</string>
+    <string name="preset_chill">Chill</string>
+    <string name="preset_club">Club</string>
+    <string name="preset_strobe">Strobe</string>
+    <string name="cd_beat_visualizer">Live low-frequency bass spectrum and beat pulse ring</string>
+    <string name="cd_start_stop">Toggle BeatFlash audio reactive flashlight</string>
+    <string name="cd_test_flash">Trigger a short test flash pulse</string>
+</resources>
