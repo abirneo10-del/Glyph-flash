@@ -44,13 +44,35 @@ class BeatFlashService : Service() {
 
         val notification = buildNotification()
         val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         } else {
             0
         }
-        try {
+
+        val foregroundStarted = try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            true
         } catch (_: SecurityException) {
+            // Fallback to microphone-only FGS type if OEM denies camera FGS type
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                    )
+                    true
+                } catch (_: SecurityException) {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+
+        if (!foregroundStarted) {
             releaseWakeLock()
             engine.stop()
             stopSelf()
@@ -63,8 +85,9 @@ class BeatFlashService : Service() {
             releaseWakeLock()
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
+            return START_NOT_STICKY
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onDestroy() {

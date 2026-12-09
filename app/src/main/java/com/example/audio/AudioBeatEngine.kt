@@ -68,8 +68,9 @@ object BeatFlashEngineProvider {
 }
 
 /**
- * Coordinates audio capture ([Visualizer] session 0 for YouTube/Spotify/TikTok/system output
- * with automatic [AudioRecord] fallback on offload devices), [BeatDetector], and [TorchController].
+ * Coordinates background-resilient audio capture ([Visualizer] session 0 for
+ * YouTube/Spotify/TikTok/system output, re-attaching automatically across app/route changes,
+ * plus optional [AudioRecord] speaker capture), [BeatDetector], and [TorchController].
  */
 class AudioBeatEngine(context: Context) {
 
@@ -85,10 +86,10 @@ class AudioBeatEngine(context: Context) {
     private var pulseMonitorJob: Job? = null
 
     @Volatile
-    private var lastNonZeroVisualizerMs: Long = 0L
+    private var lastVisualizerCallbackMs: Long = 0L
 
     @Volatile
-    private var musicActiveSilenceSinceMs: Long = 0L
+    private var lastReattachAttemptMs: Long = 0L
 
     @Volatile
     private var lastTorchUpdateMs: Long = 0L
@@ -131,8 +132,8 @@ class AudioBeatEngine(context: Context) {
 
         beatDetector.reset()
         val now = SystemClock.elapsedRealtime()
-        lastNonZeroVisualizerMs = now
-        musicActiveSilenceSinceMs = 0L
+        lastVisualizerCallbackMs = now
+        lastReattachAttemptMs = now
         lastTorchUpdateMs = 0L
         binaryCycleStartMs = now
 
@@ -200,14 +201,16 @@ class AudioBeatEngine(context: Context) {
 
     fun release() {
         stop()
+        torchController.release()
         scope.cancel()
     }
 
     @Synchronized
     private fun restartCaptureSource() {
         stopAllCaptureSources()
-        lastNonZeroVisualizerMs = SystemClock.elapsedRealtime()
-        musicActiveSilenceSinceMs = 0L
+        val now = SystemClock.elapsedRealtime()
+        lastVisualizerCallbackMs = now
+        lastReattachAttemptMs = now
         val ok = when (flashConfig.audioSource) {
             AudioSourcePreference.MICROPHONE -> startMicrophoneCapture()
             AudioSourcePreference.SYSTEM_MIX -> startVisualizerCapture()
@@ -215,6 +218,17 @@ class AudioBeatEngine(context: Context) {
         }
         if (!ok) {
             _snapshot.update { it.copy(errorState = EngineError.VISUALIZER_INIT_FAILED) }
+        }
+    }
+
+    @Synchronized
+    private fun reattachVisualizerSafely() {
+        if (!_snapshot.value.isRunning) return
+        if (flashConfig.audioSource == AudioSourcePreference.MICROPHONE) return
+        releaseVisualizer()
+        val ok = startVisualizerCapture()
+        if (!ok && flashConfig.audioSource == AudioSourcePreference.AUTO) {
+            startMicrophoneCapture()
         }
     }
 
@@ -240,6 +254,7 @@ class AudioBeatEngine(context: Context) {
                             fft: ByteArray?,
                             samplingRate: Int,
                         ) {
+                            lastVisualizerCallbackMs = SystemClock.elapsedRealtime()
                             if (fft != null) {
                                 processFftFrame(fft, samplingRate, ActiveCaptureSource.SYSTEM_MIX)
                             }
@@ -253,6 +268,7 @@ class AudioBeatEngine(context: Context) {
             }
 
             visualizer = audioVisualizer
+            lastVisualizerCallbackMs = SystemClock.elapsedRealtime()
             _snapshot.update {
                 it.copy(
                     isRunning = true,
@@ -348,11 +364,6 @@ class AudioBeatEngine(context: Context) {
             nowMs = nowMs,
         )
 
-        if (source == ActiveCaptureSource.SYSTEM_MIX && frame.songEnergy > 0.015f) {
-            lastNonZeroVisualizerMs = nowMs
-            musicActiveSilenceSinceMs = 0L
-        }
-
         if (frame.isBeatTriggered) {
             binaryCycleStartMs = nowMs
         }
@@ -396,7 +407,6 @@ class AudioBeatEngine(context: Context) {
             return null
         }
 
-        // Throttle hardware Binder IPC to avoid saturating Camera2 HAL during smooth ramps
         val elapsedSinceUpdate = nowMs - lastTorchUpdateMs
         if (!isBeatTriggered && elapsedSinceUpdate < MIN_TORCH_UPDATE_INTERVAL_MS) {
             return null
@@ -405,8 +415,6 @@ class AudioBeatEngine(context: Context) {
         val ok = if (torchController.supportsVariableBrightness) {
             torchController.setTorchIntensity(targetIntensity)
         } else {
-            // For binary LEDs without hardware dimming, use a camera-safe 160ms duty window
-            // so soft beats pulse briefly (~55ms) and heavy beats hold strongly (~140-160ms).
             val phaseMs = (nowMs - binaryCycleStartMs).coerceAtLeast(0L) % BINARY_CYCLE_MS
             val onWindowMs = (BINARY_CYCLE_MS * targetIntensity).toLong().coerceIn(50L, BINARY_CYCLE_MS)
             val shouldIlluminate = isBeatTriggered || targetIntensity >= 0.78f || phaseMs < onWindowMs
@@ -424,26 +432,18 @@ class AudioBeatEngine(context: Context) {
                 val nowMs = SystemClock.elapsedRealtime()
                 val current = _snapshot.value
 
+                // Keep Visualizer(0) alive across app switches (YouTube/Spotify/TikTok):
+                // if AudioFlinger stalls callbacks while music is playing, re-attach Visualizer(0)
+                // without dropping out to background-restricted AudioRecord.
                 val isMusicPlaying = audioManager?.isMusicActive == true
-                if (!isMusicPlaying) {
-                    lastNonZeroVisualizerMs = nowMs
-                    musicActiveSilenceSinceMs = 0L
-                } else if (
-                    flashConfig.audioSource == AudioSourcePreference.AUTO &&
-                    current.activeCaptureSource == ActiveCaptureSource.SYSTEM_MIX
+                if (
+                    current.activeCaptureSource == ActiveCaptureSource.SYSTEM_MIX &&
+                    isMusicPlaying &&
+                    (nowMs - lastVisualizerCallbackMs) > VISUALIZER_STALL_TIMEOUT_MS &&
+                    (nowMs - lastReattachAttemptMs) > REATTACH_COOLDOWN_MS
                 ) {
-                    if (nowMs - lastNonZeroVisualizerMs > 2_500L) {
-                        if (musicActiveSilenceSinceMs == 0L) {
-                            musicActiveSilenceSinceMs = nowMs
-                        } else if (nowMs - musicActiveSilenceSinceMs > 1_200L) {
-                            releaseVisualizer()
-                            if (startMicrophoneCapture()) {
-                                continue
-                            }
-                        }
-                    }
-                } else {
-                    musicActiveSilenceSinceMs = 0L
+                    lastReattachAttemptMs = nowMs
+                    reattachVisualizerSafely()
                 }
 
                 val decayed = beatDetector.decayedIntensity(nowMs, flashConfig)
@@ -497,5 +497,7 @@ class AudioBeatEngine(context: Context) {
     companion object {
         private const val MIN_TORCH_UPDATE_INTERVAL_MS = 35L
         private const val BINARY_CYCLE_MS = 160L
+        private const val VISUALIZER_STALL_TIMEOUT_MS = 2_500L
+        private const val REATTACH_COOLDOWN_MS = 3_000L
     }
 }

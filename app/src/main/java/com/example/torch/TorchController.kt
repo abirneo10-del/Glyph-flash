@@ -5,12 +5,14 @@ import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import kotlin.math.roundToInt
 
 /**
  * Safely manages the device rear camera flash unit via [CameraManager.setTorchMode]
- * and [CameraManager.turnOnTorchWithStrengthLevel] on Android 13+ devices that support
- * variable hardware torch brightness.
+ * and [CameraManager.turnOnTorchWithStrengthLevel] on Android 13+ devices, while staying
+ * synchronized with external OS torch state changes via [CameraManager.TorchCallback].
  */
 class TorchController(context: Context) {
 
@@ -29,6 +31,33 @@ class TorchController(context: Context) {
 
     @Volatile
     private var currentStrengthLevel: Int = 0
+
+    private val torchCallback = object : CameraManager.TorchCallback() {
+        override fun onTorchModeChanged(cameraId: String, enabled: Boolean) {
+            if (cameraId == flashCameraId) {
+                currentTorchState = enabled
+                if (!enabled) {
+                    currentStrengthLevel = 0
+                }
+            }
+        }
+
+        override fun onTorchModeUnavailable(cameraId: String) {
+            if (cameraId == flashCameraId) {
+                resetState()
+            }
+        }
+    }
+
+    init {
+        val manager = cameraManager
+        if (manager != null && flashCameraId != null) {
+            try {
+                manager.registerTorchCallback(torchCallback, Handler(Looper.getMainLooper()))
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     val hasFlashHardware: Boolean
         get() = flashCameraId != null
@@ -76,10 +105,6 @@ class TorchController(context: Context) {
         }
     }
 
-    /**
-     * Sets torch brightness proportionally from 0.0 (off) to 1.0 (max power) when supported by
-     * Android 13+ hardware, or switches the torch on/off on binary flash units.
-     */
     @Synchronized
     fun setTorchIntensity(intensity: Float): Boolean {
         val clamped = intensity.coerceIn(0f, 1f)
@@ -113,9 +138,6 @@ class TorchController(context: Context) {
         return setTorch(true)
     }
 
-    /**
-     * Updates binary torch state only when a state transition is needed.
-     */
     @Synchronized
     fun setTorch(enabled: Boolean): Boolean {
         val manager = cameraManager ?: return false
@@ -146,10 +168,17 @@ class TorchController(context: Context) {
         try {
             manager.setTorchMode(cameraId, false)
         } catch (_: Exception) {
-            // Ignore hardware errors on shutdown
         } finally {
             resetState()
         }
+    }
+
+    fun release() {
+        try {
+            cameraManager?.unregisterTorchCallback(torchCallback)
+        } catch (_: Exception) {
+        }
+        turnOffSafely()
     }
 
     private fun resetState() {
