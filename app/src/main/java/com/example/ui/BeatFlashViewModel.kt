@@ -5,13 +5,16 @@ import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.R
-import com.example.audio.AudioBeatEngine
+import com.example.audio.ActiveCaptureSource
 import com.example.audio.AudioEngineSnapshot
+import com.example.audio.AudioSourcePreference
 import com.example.audio.BeatDetector
+import com.example.audio.BeatFlashEngineProvider
 import com.example.audio.EngineError
 import com.example.audio.FlashConfig
 import com.example.audio.FlashSyncMode
 import com.example.audio.FrequencyBandTarget
+import com.example.service.BeatFlashService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,12 +28,15 @@ data class BeatFlashUiState(
     val hasFlashHardware: Boolean = true,
     val supportsVariableBrightness: Boolean = false,
     val maxStrengthLevel: Int = 1,
+    val activeCaptureSource: ActiveCaptureSource = ActiveCaptureSource.NONE,
     val hasRequiredPermissions: Boolean = false,
     val permissionsDenied: Boolean = false,
     val flashConfig: FlashConfig = FlashConfig(),
     val bassEnergy: Float = 0f,
     val songEnergy: Float = 0f,
     val peakEnergy: Float = 0f,
+    val dominantFrequencyHz: Int = 120,
+    val normalizedFrequency: Float = 0.15f,
     val spectrumBands: List<Float> = List(BeatDetector.DEFAULT_BAND_COUNT) { 0f },
     val beatsDetected: Int = 0,
     val estimatedBpm: Int? = null,
@@ -42,7 +48,8 @@ data class BeatFlashUiState(
 
 class BeatFlashViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val engine = AudioBeatEngine(application)
+    private val appContext = application.applicationContext
+    private val engine = BeatFlashEngineProvider.get(appContext)
 
     private val _uiState = MutableStateFlow(
         BeatFlashUiState(
@@ -65,9 +72,12 @@ class BeatFlashViewModel(application: Application) : AndroidViewModel(applicatio
                         hasFlashHardware = snapshot.hasFlashHardware,
                         supportsVariableBrightness = snapshot.supportsVariableBrightness,
                         maxStrengthLevel = snapshot.maxStrengthLevel,
+                        activeCaptureSource = snapshot.activeCaptureSource,
                         bassEnergy = snapshot.bassEnergy,
                         songEnergy = snapshot.songEnergy,
                         peakEnergy = snapshot.peakEnergy,
+                        dominantFrequencyHz = snapshot.dominantFrequencyHz,
+                        normalizedFrequency = snapshot.normalizedFrequency,
                         spectrumBands = snapshot.spectrumBands,
                         beatsDetected = snapshot.beatsDetected,
                         estimatedBpm = snapshot.estimatedBpm,
@@ -100,10 +110,11 @@ class BeatFlashViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun startListening() {
-        engine.start()
+        BeatFlashService.start(appContext)
     }
 
     fun stopListening() {
+        BeatFlashService.stop(appContext)
         engine.stop()
     }
 
@@ -113,6 +124,10 @@ class BeatFlashViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateSyncMode(mode: FlashSyncMode) {
         updateConfig { it.copy(syncMode = mode) }
+    }
+
+    fun updateAudioSource(source: AudioSourcePreference) {
+        updateConfig { it.copy(audioSource = source) }
     }
 
     fun updateFrequencyTarget(target: FrequencyBandTarget) {
@@ -168,20 +183,17 @@ class BeatFlashViewModel(application: Application) : AndroidViewModel(applicatio
         return when {
             snapshot.errorState == EngineError.VISUALIZER_INIT_FAILED -> R.string.status_visualizer_error
             snapshot.isRunning && !snapshot.hasFlashHardware -> R.string.status_no_flash
+            snapshot.isRunning && snapshot.activeCaptureSource == ActiveCaptureSource.MICROPHONE_FALLBACK ->
+                R.string.status_listening_mic_fallback
             snapshot.isRunning -> when (syncMode) {
+                FlashSyncMode.BEAT_DIM -> R.string.status_listening_beat_dim
                 FlashSyncMode.SONG_FOLLOW -> R.string.status_listening_song_flow
                 FlashSyncMode.BEAT_STROBE -> R.string.status_listening_beat_strobe
-                FlashSyncMode.BASS_PULSE -> R.string.status_listening_bass_pulse
             }
             permissionsDenied -> R.string.status_permissions_denied
             !hasPermissions -> R.string.status_permissions_needed
             !snapshot.hasFlashHardware -> R.string.status_no_flash
             else -> R.string.status_ready
         }
-    }
-
-    override fun onCleared() {
-        engine.release()
-        super.onCleared()
     }
 }

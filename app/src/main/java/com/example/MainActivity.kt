@@ -2,6 +2,7 @@ package com.example
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -39,15 +40,15 @@ class MainActivity : ComponentActivity() {
                     ?: hasPermission(Manifest.permission.CAMERA)
                 val audioGranted = results[Manifest.permission.RECORD_AUDIO]
                     ?: hasPermission(Manifest.permission.RECORD_AUDIO)
-                val allGranted = cameraGranted && audioGranted
-                viewModel.syncPermissions(granted = allGranted, showDeniedMessage = !allGranted)
-                if (allGranted) {
+                val coreGranted = cameraGranted && audioGranted
+                viewModel.syncPermissions(granted = coreGranted, showDeniedMessage = !coreGranted)
+                if (coreGranted) {
                     viewModel.startListening()
                 }
             }
 
             LaunchedEffect(Unit) {
-                viewModel.syncPermissions(granted = hasRequiredPermissions())
+                viewModel.syncPermissions(granted = hasCorePermissions())
             }
 
             BeatFlashTheme {
@@ -56,15 +57,16 @@ class MainActivity : ComponentActivity() {
                     onStartStopClick = {
                         if (uiState.isListening) {
                             viewModel.stopListening()
-                        } else if (hasRequiredPermissions()) {
+                        } else if (hasCorePermissions() && hasNotificationPermissionOrLegacy()) {
                             viewModel.syncPermissions(granted = true)
                             viewModel.startListening()
                         } else {
-                            permissionLauncher.launch(REQUIRED_PERMISSIONS)
+                            permissionLauncher.launch(permissionsToRequest())
                         }
                     },
                     onSensitivityChange = viewModel::updateSensitivity,
                     onSyncModeChange = viewModel::updateSyncMode,
+                    onAudioSourceChange = viewModel::updateAudioSource,
                     onFrequencyTargetChange = viewModel::updateFrequencyTarget,
                     onMinPowerChange = viewModel::updateMinPower,
                     onMaxPowerChange = viewModel::updateMaxPower,
@@ -73,7 +75,7 @@ class MainActivity : ComponentActivity() {
                         if (hasPermission(Manifest.permission.CAMERA)) {
                             viewModel.triggerTestFlash()
                         } else {
-                            permissionLauncher.launch(REQUIRED_PERMISSIONS)
+                            permissionLauncher.launch(permissionsToRequest())
                         }
                     },
                 )
@@ -81,15 +83,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onStop() {
-        super.onStop()
-        if (viewModel.uiState.value.isListening) {
-            viewModel.stopListening()
+    private fun hasCorePermissions(): Boolean {
+        return CORE_PERMISSIONS.all { hasPermission(it) }
+    }
+
+    private fun hasNotificationPermissionOrLegacy(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            true
         }
     }
 
-    private fun hasRequiredPermissions(): Boolean {
-        return REQUIRED_PERMISSIONS.all { hasPermission(it) }
+    private fun permissionsToRequest(): Array<String> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            CORE_PERMISSIONS + Manifest.permission.POST_NOTIFICATIONS
+        } else {
+            CORE_PERMISSIONS
+        }
     }
 
     private fun hasPermission(permission: String): Boolean {
@@ -98,7 +109,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private val REQUIRED_PERMISSIONS = arrayOf(
+        private val CORE_PERMISSIONS = arrayOf(
             Manifest.permission.CAMERA,
             Manifest.permission.RECORD_AUDIO,
         )

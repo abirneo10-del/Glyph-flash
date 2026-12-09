@@ -2,14 +2,21 @@ package com.example.audio
 
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
 enum class FlashSyncMode {
+    BEAT_DIM,
     SONG_FOLLOW,
     BEAT_STROBE,
-    BASS_PULSE,
+}
+
+enum class AudioSourcePreference {
+    AUTO,
+    SYSTEM_MIX,
+    MICROPHONE,
 }
 
 enum class FrequencyBandTarget {
@@ -19,7 +26,8 @@ enum class FrequencyBandTarget {
 }
 
 data class FlashConfig(
-    val syncMode: FlashSyncMode = FlashSyncMode.SONG_FOLLOW,
+    val syncMode: FlashSyncMode = FlashSyncMode.BEAT_DIM,
+    val audioSource: AudioSourcePreference = AudioSourcePreference.AUTO,
     val frequencyTarget: FrequencyBandTarget = FrequencyBandTarget.BASS_SUB,
     val sensitivity: Float = 0.65f,
     val minPower: Float = 0.08f,
@@ -32,6 +40,8 @@ data class BeatAnalysisFrame(
     val songEnergy: Float,
     val peakEnergy: Float,
     val targetIntensity: Float,
+    val dominantFrequencyHz: Int,
+    val normalizedFrequency: Float,
     val isBeatTriggered: Boolean,
     val shouldTorchBeOn: Boolean,
     val spectrumBands: List<Float>,
@@ -39,9 +49,10 @@ data class BeatAnalysisFrame(
 )
 
 /**
- * Pure FFT analyzer for Android [android.media.audiofx.Visualizer] frequency data.
- * Supports continuous song-following intensity (low sound -> soft glow, louder/beat -> powerful
- * flash) as well as beat-strobe and bass-pulse modes with customizable power and frequency focus.
+ * Pure FFT analyzer for Android audio data.
+ * Detects beats using energy ratio + spectral flux onset detection, produces a smooth
+ * high-to-low dimming envelope on every beat in [FlashSyncMode.BEAT_DIM], and computes a
+ * smoothed logarithmic spectral centroid for fluid frequency-driven color shifting.
  */
 class BeatDetector(
     private val bandCount: Int = DEFAULT_BAND_COUNT,
@@ -54,6 +65,10 @@ class BeatDetector(
     private var beatPulseEndMs: Long = 0L
     private var lastBeatImpact: Float = 0f
     private var lastAudioTimestampMs: Long = 0L
+    private var lastSongEnergy: Float = 0f
+    private var previousMagnitudes: FloatArray? = null
+    private var smoothedNormalizedFreq: Float = 0.15f
+    private var smoothedFreqHz: Float = 120f
     private val recentBeatTimestampsMs = ArrayDeque<Long>(10)
 
     fun reset() {
@@ -64,36 +79,31 @@ class BeatDetector(
         beatPulseEndMs = 0L
         lastBeatImpact = 0f
         lastAudioTimestampMs = 0L
+        lastSongEnergy = 0f
+        previousMagnitudes = null
+        smoothedNormalizedFreq = 0.15f
+        smoothedFreqHz = 120f
         recentBeatTimestampsMs.clear()
     }
 
     fun isTorchHoldActive(nowMs: Long): Boolean = nowMs < beatPulseEndMs
 
     /**
-     * Computes decayed flash intensity when no new FFT frame has arrived yet.
+     * Evaluates smooth high-to-low dimming intensity at 60Hz between FFT callbacks so hardware
+     * torch dimming glides seamlessly from beat peak down to low glow.
      */
     fun decayedIntensity(nowMs: Long, config: FlashConfig): Float {
         val elapsedSinceFrame = (nowMs - lastAudioTimestampMs).coerceAtLeast(0L)
-        if (elapsedSinceFrame > 450L && !isTorchHoldActive(nowMs)) {
+        if (elapsedSinceFrame > 600L && !isBeatDimWindowActive(nowMs, config)) {
             smoothedEnvelope = 0f
             return 0f
         }
-        return when (config.syncMode) {
-            FlashSyncMode.BEAT_STROBE -> {
-                if (isTorchHoldActive(nowMs)) {
-                    mapIntoPowerRange(lastBeatImpact, config)
-                } else {
-                    0f
-                }
-            }
-            FlashSyncMode.SONG_FOLLOW,
-            FlashSyncMode.BASS_PULSE,
-            -> {
-                val decayFactor = max(0f, 1f - (elapsedSinceFrame / 350f))
-                val base = smoothedEnvelope * decayFactor
-                if (base <= 0.02f) 0f else mapIntoPowerRange(base, config)
-            }
-        }
+        return computeModeIntensity(
+            nowMs = nowMs,
+            config = config,
+            songEnergy = lastSongEnergy * max(0f, 1f - (elapsedSinceFrame / 500f)),
+            envelope = smoothedEnvelope * max(0f, 1f - (elapsedSinceFrame / 420f)),
+        )
     }
 
     fun analyze(
@@ -123,6 +133,8 @@ class BeatDetector(
                 songEnergy = 0f,
                 peakEnergy = 0f,
                 targetIntensity = decayed,
+                dominantFrequencyHz = smoothedFreqHz.toInt(),
+                normalizedFrequency = smoothedNormalizedFreq,
                 isBeatTriggered = false,
                 shouldTorchBeOn = decayed > 0.01f,
                 spectrumBands = List(bandCount) { 0f },
@@ -174,23 +186,35 @@ class BeatDetector(
         )
 
         val songEnergy = max(bassEnergy, fullSongEnergy)
+        lastSongEnergy = songEnergy
         val targetEnergy = when (config.frequencyTarget) {
             FrequencyBandTarget.BASS_SUB -> (0.76f * bassEnergy + 0.24f * fullSongEnergy).coerceIn(0f, 1f)
             FrequencyBandTarget.FULL_SONG -> fullSongEnergy
             FrequencyBandTarget.HIGHS_BEAT -> (0.72f * highsEnergy + 0.28f * bassEnergy).coerceIn(0f, 1f)
         }
 
+        val spectralFlux = computeSpectralFlux(
+            magnitudes = magnitudes,
+            binCount = binCount,
+            binHz = binHz,
+            target = config.frequencyTarget,
+        )
+        previousMagnitudes = magnitudes
+
         peakEnergy = max(targetEnergy, peakEnergy * 0.92f)
         if (rollingTargetAverage == 0f) {
             rollingTargetAverage = targetEnergy
         }
 
-        val multiplier = 1.62f - (sensitivity * 0.52f)
-        val beatFloor = 0.24f - (sensitivity * 0.19f)
+        val multiplier = 1.54f - (sensitivity * 0.46f)
+        val beatFloor = 0.18f - (sensitivity * 0.14f)
+        val fluxThreshold = 0.13f - (sensitivity * 0.08f)
         val pulseDurationMs = (165L - (speed * 95L).toLong()).coerceIn(60L, 180L)
 
+        val isEnergySpike = targetEnergy > rollingTargetAverage * multiplier
+        val isFluxOnset = spectralFlux > fluxThreshold && targetEnergy > rollingTargetAverage * 1.05f
         val beatTriggered = targetEnergy >= beatFloor &&
-            targetEnergy > rollingTargetAverage * multiplier &&
+            (isEnergySpike || isFluxOnset) &&
             (nowMs - lastBeatTimestampMs) >= minBeatCooldownMs
 
         if (beatTriggered) {
@@ -201,66 +225,31 @@ class BeatDetector(
             } else {
                 targetEnergy
             }
-            lastBeatImpact = (0.55f * targetEnergy + 0.45f * ratioBoost).coerceIn(0.25f, 1f)
+            lastBeatImpact = (0.55f * targetEnergy + 0.45f * ratioBoost).coerceIn(0.20f, 1f)
             recordBeatTimestamp(nowMs)
         }
 
-        // Smooth attack & release envelope driven by responseSpeed
-        val attackAlpha = 0.42f + (speed * 0.48f)
-        val releaseAlpha = 0.10f + (speed * 0.30f)
+        val attackAlpha = 0.45f + (speed * 0.45f)
+        val releaseAlpha = 0.08f + (speed * 0.24f)
         val alpha = if (targetEnergy > smoothedEnvelope) attackAlpha else releaseAlpha
         smoothedEnvelope = (smoothedEnvelope * (1f - alpha)) + (targetEnergy * alpha)
 
         rollingTargetAverage = (rollingTargetAverage * 0.88f) + (targetEnergy * 0.12f)
 
         val noiseFloor = 0.045f - (sensitivity * 0.036f)
-        val gain = 0.90f + (sensitivity * 1.15f)
-        val beatHoldFactor = if (nowMs < beatPulseEndMs) {
-            val remaining = (beatPulseEndMs - nowMs).toFloat() / pulseDurationMs.toFloat()
-            remaining.coerceIn(0f, 1f)
-        } else {
-            0f
+        val centroidHz = computeSpectralCentroidHz(magnitudes, binCount, binHz)
+        if (centroidHz != null && songEnergy >= noiseFloor * 0.8f) {
+            smoothedFreqHz = (smoothedFreqHz * 0.82f) + (centroidHz * 0.18f)
+            val norm = normalizeLogFrequency(smoothedFreqHz)
+            smoothedNormalizedFreq = (smoothedNormalizedFreq * 0.80f) + (norm * 0.20f)
         }
 
-        val rawNormalizedIntensity = when (config.syncMode) {
-            FlashSyncMode.SONG_FOLLOW -> {
-                if (songEnergy < noiseFloor && beatHoldFactor <= 0f) {
-                    0f
-                } else {
-                    val activeLevel = ((smoothedEnvelope - noiseFloor).coerceAtLeast(0f) * gain)
-                        .coerceIn(0f, 0.85f)
-                    val beatKick = beatHoldFactor * (0.28f + 0.25f * lastBeatImpact)
-                    (activeLevel + beatKick).coerceIn(0f, 1f)
-                }
-            }
-
-            FlashSyncMode.BEAT_STROBE -> {
-                if (beatHoldFactor > 0f) {
-                    val impact = (0.45f + 0.55f * lastBeatImpact).coerceIn(0f, 1f)
-                    (impact * (0.65f + 0.35f * beatHoldFactor)).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
-            }
-
-            FlashSyncMode.BASS_PULSE -> {
-                val bassGate = max(noiseFloor * 1.6f, 0.06f)
-                if (bassEnergy < bassGate && beatHoldFactor <= 0f) {
-                    0f
-                } else {
-                    val bassScaled = ((bassEnergy - bassGate).coerceAtLeast(0f) * (gain * 1.1f))
-                        .coerceIn(0f, 0.9f)
-                    max(bassScaled, beatHoldFactor * lastBeatImpact).coerceIn(0f, 1f)
-                }
-            }
-        }
-
-        val finalIntensity = if (rawNormalizedIntensity <= 0.005f) {
-            0f
-        } else {
-            mapIntoPowerRange(rawNormalizedIntensity, config)
-        }
-
+        val finalIntensity = computeModeIntensity(
+            nowMs = nowMs,
+            config = config,
+            songEnergy = songEnergy,
+            envelope = smoothedEnvelope,
+        )
         val bands = buildLogSpectrumBands(magnitudes, binCount)
 
         return BeatAnalysisFrame(
@@ -268,11 +257,148 @@ class BeatDetector(
             songEnergy = songEnergy,
             peakEnergy = peakEnergy,
             targetIntensity = finalIntensity,
+            dominantFrequencyHz = smoothedFreqHz.toInt().coerceIn(30, 8000),
+            normalizedFrequency = smoothedNormalizedFreq.coerceIn(0f, 1f),
             isBeatTriggered = beatTriggered,
             shouldTorchBeOn = finalIntensity > 0.01f,
             spectrumBands = bands,
             estimatedBpm = computeEstimatedBpm(),
         )
+    }
+
+    private fun dimDurationMs(config: FlashConfig): Long {
+        val speed = config.responseSpeed.coerceIn(0f, 1f)
+        return (460L - (speed * 240L).toLong()).coerceIn(200L, 480L)
+    }
+
+    private fun isBeatDimWindowActive(nowMs: Long, config: FlashConfig): Boolean {
+        if (lastBeatTimestampMs == 0L) return false
+        return (nowMs - lastBeatTimestampMs) < dimDurationMs(config)
+    }
+
+    private fun computeModeIntensity(
+        nowMs: Long,
+        config: FlashConfig,
+        songEnergy: Float,
+        envelope: Float,
+    ): Float {
+        val sensitivity = config.sensitivity.coerceIn(0f, 1f)
+        val noiseFloor = 0.045f - (sensitivity * 0.036f)
+        val gain = 0.90f + (sensitivity * 1.15f)
+
+        val rawNormalized = when (config.syncMode) {
+            FlashSyncMode.BEAT_DIM -> {
+                val fadeMs = dimDurationMs(config)
+                val beatFade = if (lastBeatTimestampMs > 0L) {
+                    val elapsed = (nowMs - lastBeatTimestampMs).coerceAtLeast(0L)
+                    if (elapsed < fadeMs) {
+                        val progress = elapsed.toFloat() / fadeMs.toFloat()
+                        val smoothDecay = (1f - progress) * (1f - progress)
+                        val peak = (0.55f + 0.45f * lastBeatImpact).coerceIn(0.35f, 1f)
+                        peak * smoothDecay
+                    } else {
+                        0f
+                    }
+                } else {
+                    0f
+                }
+
+                // When audio is playing between beats, preserve a gentle low ambient shimmer;
+                // when silent, fade smoothly all the way to 0f.
+                val ambientBed = if (songEnergy >= noiseFloor) {
+                    ((envelope - noiseFloor).coerceAtLeast(0f) * gain * 0.35f).coerceIn(0f, 0.30f)
+                } else {
+                    0f
+                }
+                max(beatFade, ambientBed).coerceIn(0f, 1f)
+            }
+
+            FlashSyncMode.SONG_FOLLOW -> {
+                if (songEnergy < noiseFloor && !isTorchHoldActive(nowMs)) {
+                    0f
+                } else {
+                    val activeLevel = ((envelope - noiseFloor).coerceAtLeast(0f) * gain)
+                        .coerceIn(0f, 0.85f)
+                    val fadeMs = dimDurationMs(config)
+                    val beatKick = if (lastBeatTimestampMs > 0L && (nowMs - lastBeatTimestampMs) < fadeMs) {
+                        val progress = (nowMs - lastBeatTimestampMs).toFloat() / fadeMs.toFloat()
+                        (1f - progress) * (0.28f + 0.25f * lastBeatImpact)
+                    } else {
+                        0f
+                    }
+                    (activeLevel + beatKick).coerceIn(0f, 1f)
+                }
+            }
+
+            FlashSyncMode.BEAT_STROBE -> {
+                if (isTorchHoldActive(nowMs)) {
+                    (0.45f + 0.55f * lastBeatImpact).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+            }
+        }
+
+        if (rawNormalized <= 0.008f) return 0f
+        return mapIntoPowerRange(rawNormalized, config)
+    }
+
+    private fun computeSpectralFlux(
+        magnitudes: FloatArray,
+        binCount: Int,
+        binHz: Float,
+        target: FrequencyBandTarget,
+    ): Float {
+        val prev = previousMagnitudes ?: return 0f
+        if (prev.size != magnitudes.size) return 0f
+
+        val (lowHz, highHz) = when (target) {
+            FrequencyBandTarget.BASS_SUB -> 20f to 250f
+            FrequencyBandTarget.FULL_SONG -> 20f to 4000f
+            FrequencyBandTarget.HIGHS_BEAT -> 250f to 6000f
+        }
+        val minBin = max(1, (lowHz / binHz).toInt())
+        val maxBin = min(binCount - 1, max(minBin + 1, (highHz / binHz).toInt()))
+
+        var fluxSum = 0f
+        var count = 0
+        for (b in minBin..maxBin) {
+            val diff = magnitudes[b] - prev[b]
+            if (diff > 0f) {
+                fluxSum += diff
+            }
+            count++
+        }
+        return if (count > 0) (fluxSum / count) * 2.2f else 0f
+    }
+
+    private fun computeSpectralCentroidHz(
+        magnitudes: FloatArray,
+        binCount: Int,
+        binHz: Float,
+    ): Float? {
+        val minBin = max(1, (35f / binHz).toInt())
+        val maxBin = min(binCount - 1, max(minBin + 1, (5500f / binHz).toInt()))
+
+        var weightedFreqSum = 0f
+        var energySum = 0f
+        for (bin in minBin..maxBin) {
+            val m = magnitudes[bin]
+            val power = m * m
+            if (power > 0.0005f) {
+                weightedFreqSum += (bin * binHz) * power
+                energySum += power
+            }
+        }
+        if (energySum <= 0.001f) return null
+        return (weightedFreqSum / energySum).coerceIn(40f, 5500f)
+    }
+
+    private fun normalizeLogFrequency(freqHz: Float): Float {
+        val minLog = ln(60f)
+        val maxLog = ln(4200f)
+        val clamped = freqHz.coerceIn(60f, 4200f)
+        return ((ln(clamped) - minLog) / (maxLog - minLog)).coerceIn(0f, 1f)
     }
 
     private fun mapIntoPowerRange(normalized: Float, config: FlashConfig): Float {

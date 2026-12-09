@@ -1,6 +1,11 @@
 package com.example.audio
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.media.audiofx.Visualizer
 import android.os.SystemClock
 import com.example.torch.TorchController
@@ -16,6 +21,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+enum class ActiveCaptureSource {
+    NONE,
+    SYSTEM_MIX,
+    MICROPHONE_FALLBACK,
+}
+
 data class AudioEngineSnapshot(
     val isRunning: Boolean = false,
     val isTorchOn: Boolean = false,
@@ -23,9 +34,12 @@ data class AudioEngineSnapshot(
     val hasFlashHardware: Boolean = true,
     val supportsVariableBrightness: Boolean = false,
     val maxStrengthLevel: Int = 1,
+    val activeCaptureSource: ActiveCaptureSource = ActiveCaptureSource.NONE,
     val bassEnergy: Float = 0f,
     val songEnergy: Float = 0f,
     val peakEnergy: Float = 0f,
+    val dominantFrequencyHz: Int = 120,
+    val normalizedFrequency: Float = 0.15f,
     val spectrumBands: List<Float> = List(BeatDetector.DEFAULT_BAND_COUNT) { 0f },
     val beatsDetected: Int = 0,
     val estimatedBpm: Int? = null,
@@ -38,18 +52,39 @@ enum class EngineError {
 }
 
 /**
- * Coordinates [Visualizer] session 0 FFT capture, [BeatDetector] analysis, and [TorchController]
- * including variable torch strength (Android 13+) and proportional pulse modulation for binary LEDs.
+ * Shared singleton holder so [com.example.service.BeatFlashService] and
+ * [com.example.ui.BeatFlashViewModel] stay synchronized while running in the background.
+ */
+object BeatFlashEngineProvider {
+    @Volatile
+    private var instance: AudioBeatEngine? = null
+
+    fun get(context: Context): AudioBeatEngine {
+        return instance ?: synchronized(this) {
+            instance ?: AudioBeatEngine(context.applicationContext).also { instance = it }
+        }
+    }
+}
+
+/**
+ * Coordinates audio capture ([Visualizer] session 0 for YouTube/Spotify/TikTok/system output
+ * with automatic [AudioRecord] fallback on offload devices), [BeatDetector], and [TorchController].
  */
 class AudioBeatEngine(context: Context) {
 
-    private val torchController = TorchController(context.applicationContext)
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val torchController = TorchController(appContext)
     private val beatDetector = BeatDetector()
+    private val fftTransformer = FftTransformer(1024)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private var visualizer: Visualizer? = null
+    private var micJob: Job? = null
     private var pulseMonitorJob: Job? = null
     private var pwmStepCounter: Int = 0
+    private var lastNonZeroVisualizerMs: Long = 0L
+    private var musicActiveSilenceSinceMs: Long = 0L
 
     @Volatile
     private var flashConfig: FlashConfig = FlashConfig()
@@ -73,78 +108,49 @@ class AudioBeatEngine(context: Context) {
         get() = torchController.maxStrengthLevel
 
     fun updateConfig(config: FlashConfig) {
+        val previousSource = flashConfig.audioSource
         flashConfig = config
+        if (_snapshot.value.isRunning && previousSource != config.audioSource) {
+            restartCaptureSource()
+        }
     }
 
     @Synchronized
     fun start(): Boolean {
-        if (visualizer != null) return true
+        if (_snapshot.value.isRunning) return true
 
         beatDetector.reset()
         pwmStepCounter = 0
-        return try {
-            val audioVisualizer = Visualizer(0).apply {
-                val sizeRange = Visualizer.getCaptureSizeRange()
-                val preferredSize = 1024.coerceIn(sizeRange[0], sizeRange[1])
-                captureSize = preferredSize
-                scalingMode = Visualizer.SCALING_MODE_NORMALIZED
+        lastNonZeroVisualizerMs = SystemClock.elapsedRealtime()
+        musicActiveSilenceSinceMs = 0L
 
-                val captureRate = Visualizer.getMaxCaptureRate().coerceAtMost(40_000)
-                setDataCaptureListener(
-                    object : Visualizer.OnDataCaptureListener {
-                        override fun onWaveFormDataCapture(
-                            visualizer: Visualizer?,
-                            waveform: ByteArray?,
-                            samplingRate: Int,
-                        ) = Unit
-
-                        override fun onFftDataCapture(
-                            visualizer: Visualizer?,
-                            fft: ByteArray?,
-                            samplingRate: Int,
-                        ) {
-                            if (fft != null) {
-                                processFftFrame(fft, samplingRate)
-                            }
-                        }
-                    },
-                    captureRate,
-                    false,
-                    true,
-                )
-                enabled = true
-            }
-
-            visualizer = audioVisualizer
-            _snapshot.value = AudioEngineSnapshot(
-                isRunning = true,
-                isTorchOn = false,
-                torchIntensity = 0f,
-                hasFlashHardware = torchController.hasFlashHardware,
-                supportsVariableBrightness = torchController.supportsVariableBrightness,
-                maxStrengthLevel = torchController.maxStrengthLevel,
-                errorState = null,
-            )
-            startPulseWatchdog()
-            true
-        } catch (_: Exception) {
-            releaseVisualizer()
-            torchController.turnOffSafely()
-            _snapshot.value = _snapshot.value.copy(
-                isRunning = false,
-                isTorchOn = false,
-                torchIntensity = 0f,
-                errorState = EngineError.VISUALIZER_INIT_FAILED,
-            )
-            false
+        val started = when (flashConfig.audioSource) {
+            AudioSourcePreference.MICROPHONE -> startMicrophoneCapture()
+            AudioSourcePreference.SYSTEM_MIX -> startVisualizerCapture()
+            AudioSourcePreference.AUTO -> startVisualizerCapture() || startMicrophoneCapture()
         }
+
+        if (started) {
+            startPulseWatchdog()
+            return true
+        }
+
+        torchController.turnOffSafely()
+        _snapshot.value = _snapshot.value.copy(
+            isRunning = false,
+            isTorchOn = false,
+            torchIntensity = 0f,
+            activeCaptureSource = ActiveCaptureSource.NONE,
+            errorState = EngineError.VISUALIZER_INIT_FAILED,
+        )
+        return false
     }
 
     @Synchronized
     fun stop() {
         pulseMonitorJob?.cancel()
         pulseMonitorJob = null
-        releaseVisualizer()
+        stopAllCaptureSources()
         torchController.turnOffSafely()
         beatDetector.reset()
         _snapshot.value = AudioEngineSnapshot(
@@ -154,6 +160,7 @@ class AudioBeatEngine(context: Context) {
             hasFlashHardware = torchController.hasFlashHardware,
             supportsVariableBrightness = torchController.supportsVariableBrightness,
             maxStrengthLevel = torchController.maxStrengthLevel,
+            activeCaptureSource = ActiveCaptureSource.NONE,
             spectrumBands = List(BeatDetector.DEFAULT_BAND_COUNT) { 0f },
             beatsDetected = _snapshot.value.beatsDetected,
             errorState = null,
@@ -180,7 +187,141 @@ class AudioBeatEngine(context: Context) {
         scope.cancel()
     }
 
-    private fun processFftFrame(fft: ByteArray, samplingRateMilliHz: Int) {
+    @Synchronized
+    private fun restartCaptureSource() {
+        stopAllCaptureSources()
+        lastNonZeroVisualizerMs = SystemClock.elapsedRealtime()
+        musicActiveSilenceSinceMs = 0L
+        val ok = when (flashConfig.audioSource) {
+            AudioSourcePreference.MICROPHONE -> startMicrophoneCapture()
+            AudioSourcePreference.SYSTEM_MIX -> startVisualizerCapture()
+            AudioSourcePreference.AUTO -> startVisualizerCapture() || startMicrophoneCapture()
+        }
+        if (!ok) {
+            _snapshot.value = _snapshot.value.copy(
+                errorState = EngineError.VISUALIZER_INIT_FAILED,
+            )
+        }
+    }
+
+    private fun startVisualizerCapture(): Boolean {
+        return try {
+            val audioVisualizer = Visualizer(0).apply {
+                val sizeRange = Visualizer.getCaptureSizeRange()
+                val preferredSize = 1024.coerceIn(sizeRange[0], sizeRange[1])
+                captureSize = preferredSize
+                scalingMode = Visualizer.SCALING_MODE_NORMALIZED
+
+                val captureRate = Visualizer.getMaxCaptureRate().coerceAtMost(40_000)
+                setDataCaptureListener(
+                    object : Visualizer.OnDataCaptureListener {
+                        override fun onWaveFormDataCapture(
+                            visualizer: Visualizer?,
+                            waveform: ByteArray?,
+                            samplingRate: Int,
+                        ) = Unit
+
+                        override fun onFftDataCapture(
+                            visualizer: Visualizer?,
+                            fft: ByteArray?,
+                            samplingRate: Int,
+                        ) {
+                            if (fft != null) {
+                                processFftFrame(fft, samplingRate, ActiveCaptureSource.SYSTEM_MIX)
+                            }
+                        }
+                    },
+                    captureRate,
+                    false,
+                    true,
+                )
+                enabled = true
+            }
+
+            visualizer = audioVisualizer
+            _snapshot.value = _snapshot.value.copy(
+                isRunning = true,
+                activeCaptureSource = ActiveCaptureSource.SYSTEM_MIX,
+                errorState = null,
+            )
+            true
+        } catch (_: Exception) {
+            releaseVisualizer()
+            false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startMicrophoneCapture(): Boolean {
+        val sampleRate = 44_100
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) return false
+
+        val bufferSize = maxOf(minBuf, 2048 * 2)
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferSize,
+            )
+        } catch (_: Exception) {
+            null
+        } ?: return false
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            return false
+        }
+
+        micJob?.cancel()
+        micJob = scope.launch(Dispatchers.IO) {
+            val pcmBuffer = ShortArray(1024)
+            try {
+                recorder.startRecording()
+                while (isActive) {
+                    val readCount = recorder.read(pcmBuffer, 0, pcmBuffer.size)
+                    if (readCount > 0) {
+                        val fft = fftTransformer.transformPcmToVisualizerFft(pcmBuffer, readCount)
+                        processFftFrame(
+                            fft = fft,
+                            samplingRateMilliHz = sampleRate * 1000,
+                            source = ActiveCaptureSource.MICROPHONE_FALLBACK,
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore read cancellation during shutdown
+            } finally {
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    recorder.release()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        _snapshot.value = _snapshot.value.copy(
+            isRunning = true,
+            activeCaptureSource = ActiveCaptureSource.MICROPHONE_FALLBACK,
+            errorState = null,
+        )
+        return true
+    }
+
+    private fun processFftFrame(
+        fft: ByteArray,
+        samplingRateMilliHz: Int,
+        source: ActiveCaptureSource,
+    ) {
         val nowMs = SystemClock.elapsedRealtime()
         val config = flashConfig
         val frame = beatDetector.analyze(
@@ -189,6 +330,13 @@ class AudioBeatEngine(context: Context) {
             config = config,
             nowMs = nowMs,
         )
+
+        if (source == ActiveCaptureSource.SYSTEM_MIX) {
+            if (frame.songEnergy > 0.015f) {
+                lastNonZeroVisualizerMs = nowMs
+                musicActiveSilenceSinceMs = 0L
+            }
+        }
 
         val torchError = applyTorchOutput(
             targetIntensity = frame.targetIntensity,
@@ -200,9 +348,12 @@ class AudioBeatEngine(context: Context) {
             isRunning = true,
             isTorchOn = frame.shouldTorchBeOn,
             torchIntensity = frame.targetIntensity,
+            activeCaptureSource = source,
             bassEnergy = frame.bassEnergy,
             songEnergy = frame.songEnergy,
             peakEnergy = frame.peakEnergy,
+            dominantFrequencyHz = frame.dominantFrequencyHz,
+            normalizedFrequency = frame.normalizedFrequency,
             spectrumBands = frame.spectrumBands,
             beatsDetected = current.beatsDetected + if (frame.isBeatTriggered) 1 else 0,
             estimatedBpm = frame.estimatedBpm,
@@ -223,12 +374,12 @@ class AudioBeatEngine(context: Context) {
         val ok = if (torchController.supportsVariableBrightness) {
             torchController.setTorchIntensity(targetIntensity)
         } else {
-            // Binary LEDs simulate low vs powerful flash via proportional duty cycle
-            val shouldIlluminate = if (isBeatTriggered || targetIntensity >= 0.72f) {
+            // Binary LEDs approximate smooth high-to-low dimming using an 8-step duty cycle
+            val shouldIlluminate = if (isBeatTriggered || targetIntensity >= 0.80f) {
                 true
             } else {
-                val activeSlots = (targetIntensity * 6f).toInt().coerceIn(1, 6)
-                (pwmStepCounter % 6) < activeSlots
+                val activeSlots = (targetIntensity * 8f).toInt().coerceIn(1, 8)
+                (pwmStepCounter % 8) < activeSlots
             }
             torchController.setTorch(shouldIlluminate)
         }
@@ -239,24 +390,58 @@ class AudioBeatEngine(context: Context) {
         pulseMonitorJob?.cancel()
         pulseMonitorJob = scope.launch {
             while (isActive) {
-                delay(28L)
-                pwmStepCounter = (pwmStepCounter + 1) % 60
+                delay(16L)
+                pwmStepCounter = (pwmStepCounter + 1) % 64
                 val nowMs = SystemClock.elapsedRealtime()
                 val current = _snapshot.value
+
+                // If System Mix Visualizer(0) is dead-zero while Spotify/YouTube/TikTok music is
+                // actively playing (hardware audio offload), auto-switch to Microphone fallback.
+                if (
+                    flashConfig.audioSource == AudioSourcePreference.AUTO &&
+                    current.activeCaptureSource == ActiveCaptureSource.SYSTEM_MIX &&
+                    audioManager?.isMusicActive == true
+                ) {
+                    if (nowMs - lastNonZeroVisualizerMs > 2_500L) {
+                        if (musicActiveSilenceSinceMs == 0L) {
+                            musicActiveSilenceSinceMs = nowMs
+                        } else if (nowMs - musicActiveSilenceSinceMs > 1_200L) {
+                            releaseVisualizer()
+                            if (startMicrophoneCapture()) {
+                                continue
+                            }
+                        }
+                    }
+                } else {
+                    musicActiveSilenceSinceMs = 0L
+                }
+
                 val decayed = beatDetector.decayedIntensity(nowMs, flashConfig)
-                if (decayed <= 0.01f && (current.isTorchOn || current.torchIntensity > 0f)) {
-                    torchController.turnOffSafely()
-                    _snapshot.value = current.copy(
-                        isTorchOn = false,
-                        torchIntensity = 0f,
-                        bassEnergy = current.bassEnergy * 0.6f,
-                        songEnergy = current.songEnergy * 0.6f,
-                    )
-                } else if (decayed > 0.01f && !torchController.supportsVariableBrightness) {
+                if (decayed <= 0.01f) {
+                    if (current.isTorchOn || current.torchIntensity > 0f) {
+                        torchController.turnOffSafely()
+                        _snapshot.value = current.copy(
+                            isTorchOn = false,
+                            torchIntensity = 0f,
+                            bassEnergy = current.bassEnergy * 0.65f,
+                            songEnergy = current.songEnergy * 0.65f,
+                        )
+                    }
+                } else {
                     applyTorchOutput(targetIntensity = decayed, isBeatTriggered = false)
+                    _snapshot.value = current.copy(
+                        isTorchOn = true,
+                        torchIntensity = decayed,
+                    )
                 }
             }
         }
+    }
+
+    private fun stopAllCaptureSources() {
+        micJob?.cancel()
+        micJob = null
+        releaseVisualizer()
     }
 
     private fun releaseVisualizer() {

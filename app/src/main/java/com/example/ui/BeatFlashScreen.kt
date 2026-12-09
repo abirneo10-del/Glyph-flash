@@ -2,9 +2,11 @@ package com.example.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -75,11 +77,23 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.audio.AudioSourcePreference
 import com.example.audio.FlashConfig
 import com.example.audio.FlashSyncMode
 import com.example.audio.FrequencyBandTarget
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlin.math.roundToInt
+
+private fun frequencyToSpectrumColor(normalizedFrequency: Float): Color {
+    val t = normalizedFrequency.coerceIn(0f, 1f)
+    val hue = when {
+        t < 0.25f -> 14f + (t / 0.25f) * 30f
+        t < 0.55f -> 44f + ((t - 0.25f) / 0.30f) * 124f
+        t < 0.80f -> 168f + ((t - 0.55f) / 0.25f) * 42f
+        else -> 210f + ((t - 0.80f) / 0.20f) * 82f
+    }
+    return Color.hsv(hue = hue.coerceIn(0f, 360f), saturation = 0.88f, value = 1.0f)
+}
 
 @Composable
 fun BeatFlashScreen(
@@ -87,6 +101,7 @@ fun BeatFlashScreen(
     onStartStopClick: () -> Unit,
     onSensitivityChange: (Float) -> Unit,
     onSyncModeChange: (FlashSyncMode) -> Unit,
+    onAudioSourceChange: (AudioSourcePreference) -> Unit,
     onFrequencyTargetChange: (FrequencyBandTarget) -> Unit,
     onMinPowerChange: (Float) -> Unit,
     onMaxPowerChange: (Float) -> Unit,
@@ -101,21 +116,33 @@ fun BeatFlashScreen(
     )
     val animatedIntensity by animateFloatAsState(
         targetValue = uiState.torchIntensity,
-        animationSpec = spring(stiffness = Spring.StiffnessHigh),
+        animationSpec = tween(durationMillis = 70, easing = LinearEasing),
         label = "torch_intensity_anim",
+    )
+
+    val targetFrequencyColor = if (uiState.isListening) {
+        frequencyToSpectrumColor(uiState.normalizedFrequency)
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+
+    val smoothFrequencyColor by animateColorAsState(
+        targetValue = targetFrequencyColor,
+        animationSpec = tween(durationMillis = 220, easing = LinearEasing),
+        label = "smooth_frequency_color",
     )
 
     val strobeGlowColor by animateColorAsState(
         targetValue = when {
             uiState.isTorchOn -> lerp(
-                MaterialTheme.colorScheme.secondary,
-                MaterialTheme.colorScheme.primary,
-                animatedIntensity.coerceIn(0.2f, 1f),
+                smoothFrequencyColor,
+                Color.White,
+                (animatedIntensity * 0.28f).coerceIn(0f, 0.28f),
             )
-            uiState.isListening -> MaterialTheme.colorScheme.secondary
+            uiState.isListening -> smoothFrequencyColor
             else -> MaterialTheme.colorScheme.outline
         },
-        animationSpec = spring(stiffness = Spring.StiffnessHigh),
+        animationSpec = tween(durationMillis = 90, easing = LinearEasing),
         label = "strobe_glow_color",
     )
 
@@ -138,22 +165,32 @@ fun BeatFlashScreen(
                     .padding(horizontal = 20.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                HeaderRow(uiState = uiState, accentColor = strobeGlowColor)
+                HeaderRow(
+                    uiState = uiState,
+                    accentColor = if (uiState.isListening) smoothFrequencyColor else strobeGlowColor,
+                )
 
                 VisualizerDeck(
                     uiState = uiState,
                     animatedEnergy = animatedEnergy,
                     animatedIntensity = animatedIntensity,
+                    frequencyColor = smoothFrequencyColor,
                     accentColor = strobeGlowColor,
                 )
 
                 StatusCard(
                     statusText = stringResource(id = uiState.statusResId),
-                    isListening = uiState.isListening,
-                    isTorchOn = uiState.isTorchOn,
+                    accentColor = if (uiState.isListening || uiState.isTorchOn) {
+                        strobeGlowColor
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
 
-                TelemetryRow(uiState = uiState)
+                TelemetryRow(
+                    uiState = uiState,
+                    frequencyColor = smoothFrequencyColor,
+                )
 
                 SyncModeCard(
                     selectedMode = uiState.flashConfig.syncMode,
@@ -169,6 +206,7 @@ fun BeatFlashScreen(
                     config = uiState.flashConfig,
                     supportsVariableBrightness = uiState.supportsVariableBrightness,
                     maxStrengthLevel = uiState.maxStrengthLevel,
+                    onAudioSourceChange = onAudioSourceChange,
                     onFrequencyTargetChange = onFrequencyTargetChange,
                     onMinPowerChange = onMinPowerChange,
                     onMaxPowerChange = onMaxPowerChange,
@@ -212,7 +250,7 @@ private fun HeaderRow(
         Surface(
             shape = CircleShape,
             color = accentColor.copy(alpha = 0.14f),
-            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.50f)),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -229,7 +267,7 @@ private fun HeaderRow(
                     text = if (uiState.estimatedBpm != null && uiState.isListening) {
                         "${uiState.estimatedBpm} BPM"
                     } else if (uiState.isListening) {
-                        "LIVE FFT"
+                        "${uiState.dominantFrequencyHz} HZ"
                     } else {
                         "IDLE"
                     },
@@ -246,25 +284,36 @@ private fun VisualizerDeck(
     uiState: BeatFlashUiState,
     animatedEnergy: Float,
     animatedIntensity: Float,
+    frequencyColor: Color,
     accentColor: Color,
 ) {
     val visualizerCd = stringResource(R.string.cd_beat_visualizer)
-    val primaryColor = MaterialTheme.colorScheme.primary
-    val secondaryColor = MaterialTheme.colorScheme.secondary
     val surfaceVariant = MaterialTheme.colorScheme.surfaceVariant
     val outlineColor = MaterialTheme.colorScheme.outline
+    val bandLabel = when {
+        uiState.dominantFrequencyHz < 120 -> stringResource(R.string.freq_band_sub)
+        uiState.dominantFrequencyHz < 300 -> stringResource(R.string.freq_band_bass)
+        uiState.dominantFrequencyHz < 1600 -> stringResource(R.string.freq_band_mid)
+        else -> stringResource(R.string.freq_band_high)
+    }
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(212.dp)
+            .height(216.dp)
             .semantics { contentDescription = visualizerCd },
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             width = 1.dp,
-            color = if (uiState.isTorchOn) {
-                primaryColor.copy(alpha = (0.35f + 0.55f * animatedIntensity).coerceIn(0.25f, 0.9f))
+            color = if (uiState.isTorchOn || uiState.isListening) {
+                accentColor.copy(
+                    alpha = if (uiState.isTorchOn) {
+                        (0.45f + 0.50f * animatedIntensity).coerceIn(0.4f, 0.95f)
+                    } else {
+                        0.40f
+                    },
+                )
             } else {
                 outlineColor
             },
@@ -272,13 +321,15 @@ private fun VisualizerDeck(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val center = Offset(size.width / 2f, size.height * 0.42f)
+                val center = Offset(size.width / 2f, size.height * 0.41f)
                 val maxHaloRadius = size.minDimension * 0.48f
 
                 val haloAlpha = if (uiState.isTorchOn) {
-                    (0.10f + 0.42f * animatedIntensity).coerceIn(0.08f, 0.52f)
+                    (0.14f + 0.44f * animatedIntensity).coerceIn(0.12f, 0.58f)
+                } else if (uiState.isListening) {
+                    0.07f + 0.16f * animatedEnergy
                 } else {
-                    0.05f + 0.14f * animatedEnergy
+                    0.04f
                 }
 
                 drawCircle(
@@ -301,9 +352,11 @@ private fun VisualizerDeck(
                 drawCircle(
                     color = accentColor.copy(
                         alpha = if (uiState.isTorchOn) {
-                            (0.45f + 0.55f * animatedIntensity).coerceIn(0.4f, 1f)
+                            (0.50f + 0.50f * animatedIntensity).coerceIn(0.45f, 1f)
+                        } else if (uiState.isListening) {
+                            0.55f
                         } else {
-                            0.4f
+                            0.35f
                         },
                     ),
                     radius = pulseRadius,
@@ -313,7 +366,7 @@ private fun VisualizerDeck(
 
                 drawCircle(
                     color = if (uiState.isTorchOn) {
-                        primaryColor.copy(alpha = (0.08f + 0.28f * animatedIntensity).coerceIn(0.08f, 0.36f))
+                        accentColor.copy(alpha = (0.12f + 0.28f * animatedIntensity).coerceIn(0.10f, 0.40f))
                     } else {
                         surfaceVariant.copy(alpha = 0.85f)
                     },
@@ -336,15 +389,13 @@ private fun VisualizerDeck(
                         val barHeight = level * maxBarHeight
                         val x = horizontalPad + index * (barWidth + gap)
                         val y = size.height - bottomPad - barHeight
-                        val isBassBand = index < 6
-                        val barColor = when {
-                            uiState.isTorchOn && isBassBand -> lerp(
-                                secondaryColor,
-                                primaryColor,
-                                animatedIntensity.coerceIn(0.15f, 1f),
-                            )
-                            isBassBand -> secondaryColor
-                            else -> secondaryColor.copy(alpha = 0.45f)
+                        val bandFraction = index.toFloat() / (bands.size - 1).coerceAtLeast(1)
+                        val bandSpectrumColor = frequencyToSpectrumColor(bandFraction)
+                        val barColor = if (uiState.isListening) {
+                            lerp(bandSpectrumColor, accentColor, if (uiState.isTorchOn) 0.45f else 0.22f)
+                                .copy(alpha = if (index < 6 || uiState.isTorchOn) 0.95f else 0.65f)
+                        } else {
+                            frequencyColor.copy(alpha = 0.30f)
                         }
                         drawRoundRect(
                             color = barColor,
@@ -356,10 +407,28 @@ private fun VisualizerDeck(
                 }
             }
 
+            if (uiState.isListening) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp),
+                    shape = CircleShape,
+                    color = frequencyColor.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, frequencyColor.copy(alpha = 0.4f)),
+                ) {
+                    Text(
+                        text = "${uiState.dominantFrequencyHz} Hz • $bandLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = frequencyColor,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 46.dp)
+                    .padding(top = 44.dp)
                     .size(56.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -373,7 +442,9 @@ private fun VisualizerDeck(
                     },
                     contentDescription = null,
                     tint = if (uiState.isTorchOn) {
-                        lerp(MaterialTheme.colorScheme.onSurface, primaryColor, animatedIntensity.coerceIn(0.25f, 1f))
+                        lerp(MaterialTheme.colorScheme.onSurface, accentColor, (0.4f + 0.6f * animatedIntensity).coerceIn(0.4f, 1f))
+                    } else if (uiState.isListening) {
+                        frequencyColor
                     } else {
                         MaterialTheme.colorScheme.onSurface
                     },
@@ -387,15 +458,8 @@ private fun VisualizerDeck(
 @Composable
 private fun StatusCard(
     statusText: String,
-    isListening: Boolean,
-    isTorchOn: Boolean,
+    accentColor: Color,
 ) {
-    val accent = when {
-        isTorchOn -> MaterialTheme.colorScheme.primary
-        isListening -> MaterialTheme.colorScheme.secondary
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -410,7 +474,7 @@ private fun StatusCard(
             Icon(
                 imageVector = Icons.Rounded.Bolt,
                 contentDescription = null,
-                tint = accent,
+                tint = accentColor,
                 modifier = Modifier.size(20.dp),
             )
             Text(
@@ -424,7 +488,10 @@ private fun StatusCard(
 }
 
 @Composable
-private fun TelemetryRow(uiState: BeatFlashUiState) {
+private fun TelemetryRow(
+    uiState: BeatFlashUiState,
+    frequencyColor: Color,
+) {
     val energyPercent = (uiState.bassEnergy * 100f).roundToInt().coerceIn(0, 100)
     val powerPercent = (uiState.torchIntensity * 100f).roundToInt().coerceIn(0, 100)
     val torchLabel = when {
@@ -440,7 +507,7 @@ private fun TelemetryRow(uiState: BeatFlashUiState) {
         TelemetryTile(
             label = stringResource(R.string.label_bass_energy),
             value = "$energyPercent%",
-            accentColor = MaterialTheme.colorScheme.secondary,
+            accentColor = frequencyColor,
             modifier = Modifier.weight(1f),
         )
         TelemetryTile(
@@ -459,7 +526,7 @@ private fun TelemetryRow(uiState: BeatFlashUiState) {
             label = stringResource(R.string.label_torch_state),
             value = torchLabel,
             accentColor = if (uiState.isTorchOn) {
-                MaterialTheme.colorScheme.primary
+                frequencyColor
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
             },
@@ -532,6 +599,14 @@ private fun SyncModeCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 ModeChip(
+                    label = stringResource(R.string.mode_beat_dim),
+                    selected = selectedMode == FlashSyncMode.BEAT_DIM,
+                    onClick = { onModeSelected(FlashSyncMode.BEAT_DIM) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("mode_beat_dim"),
+                )
+                ModeChip(
                     label = stringResource(R.string.mode_song_flow),
                     selected = selectedMode == FlashSyncMode.SONG_FOLLOW,
                     onClick = { onModeSelected(FlashSyncMode.SONG_FOLLOW) },
@@ -546,14 +621,6 @@ private fun SyncModeCard(
                     modifier = Modifier
                         .weight(1f)
                         .testTag("mode_beat_strobe"),
-                )
-                ModeChip(
-                    label = stringResource(R.string.mode_bass_pulse),
-                    selected = selectedMode == FlashSyncMode.BASS_PULSE,
-                    onClick = { onModeSelected(FlashSyncMode.BASS_PULSE) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("mode_bass_pulse"),
                 )
             }
         }
@@ -653,12 +720,13 @@ private fun CustomizeFlashCard(
     config: FlashConfig,
     supportsVariableBrightness: Boolean,
     maxStrengthLevel: Int,
+    onAudioSourceChange: (AudioSourcePreference) -> Unit,
     onFrequencyTargetChange: (FrequencyBandTarget) -> Unit,
     onMinPowerChange: (Float) -> Unit,
     onMaxPowerChange: (Float) -> Unit,
     onResponseSpeedChange: (Float) -> Unit,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(true) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
     val toggleCd = stringResource(R.string.cd_toggle_customize)
 
     val minPercent = (config.minPower * 100f).roundToInt().coerceIn(0, 50)
@@ -730,6 +798,36 @@ private fun CustomizeFlashCard(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                    Text(
+                        text = stringResource(R.string.label_audio_source),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ModeChip(
+                            label = stringResource(R.string.source_auto),
+                            selected = config.audioSource == AudioSourcePreference.AUTO,
+                            onClick = { onAudioSourceChange(AudioSourcePreference.AUTO) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        ModeChip(
+                            label = stringResource(R.string.source_system_mix),
+                            selected = config.audioSource == AudioSourcePreference.SYSTEM_MIX,
+                            onClick = { onAudioSourceChange(AudioSourcePreference.SYSTEM_MIX) },
+                            modifier = Modifier.weight(1f),
+                        )
+                        ModeChip(
+                            label = stringResource(R.string.source_microphone),
+                            selected = config.audioSource == AudioSourcePreference.MICROPHONE,
+                            onClick = { onAudioSourceChange(AudioSourcePreference.MICROPHONE) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
 
                     Text(
                         text = stringResource(R.string.label_frequency_target),
