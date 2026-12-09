@@ -18,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -82,9 +83,18 @@ class AudioBeatEngine(context: Context) {
     private var visualizer: Visualizer? = null
     private var micJob: Job? = null
     private var pulseMonitorJob: Job? = null
-    private var pwmStepCounter: Int = 0
+
+    @Volatile
     private var lastNonZeroVisualizerMs: Long = 0L
+
+    @Volatile
     private var musicActiveSilenceSinceMs: Long = 0L
+
+    @Volatile
+    private var lastTorchUpdateMs: Long = 0L
+
+    @Volatile
+    private var binaryCycleStartMs: Long = 0L
 
     @Volatile
     private var flashConfig: FlashConfig = FlashConfig()
@@ -120,9 +130,11 @@ class AudioBeatEngine(context: Context) {
         if (_snapshot.value.isRunning) return true
 
         beatDetector.reset()
-        pwmStepCounter = 0
-        lastNonZeroVisualizerMs = SystemClock.elapsedRealtime()
+        val now = SystemClock.elapsedRealtime()
+        lastNonZeroVisualizerMs = now
         musicActiveSilenceSinceMs = 0L
+        lastTorchUpdateMs = 0L
+        binaryCycleStartMs = now
 
         val started = when (flashConfig.audioSource) {
             AudioSourcePreference.MICROPHONE -> startMicrophoneCapture()
@@ -136,13 +148,15 @@ class AudioBeatEngine(context: Context) {
         }
 
         torchController.turnOffSafely()
-        _snapshot.value = _snapshot.value.copy(
-            isRunning = false,
-            isTorchOn = false,
-            torchIntensity = 0f,
-            activeCaptureSource = ActiveCaptureSource.NONE,
-            errorState = EngineError.VISUALIZER_INIT_FAILED,
-        )
+        _snapshot.update {
+            it.copy(
+                isRunning = false,
+                isTorchOn = false,
+                torchIntensity = 0f,
+                activeCaptureSource = ActiveCaptureSource.NONE,
+                errorState = EngineError.VISUALIZER_INIT_FAILED,
+            )
+        }
         return false
     }
 
@@ -153,18 +167,20 @@ class AudioBeatEngine(context: Context) {
         stopAllCaptureSources()
         torchController.turnOffSafely()
         beatDetector.reset()
-        _snapshot.value = AudioEngineSnapshot(
-            isRunning = false,
-            isTorchOn = false,
-            torchIntensity = 0f,
-            hasFlashHardware = torchController.hasFlashHardware,
-            supportsVariableBrightness = torchController.supportsVariableBrightness,
-            maxStrengthLevel = torchController.maxStrengthLevel,
-            activeCaptureSource = ActiveCaptureSource.NONE,
-            spectrumBands = List(BeatDetector.DEFAULT_BAND_COUNT) { 0f },
-            beatsDetected = _snapshot.value.beatsDetected,
-            errorState = null,
-        )
+        _snapshot.update { prev ->
+            AudioEngineSnapshot(
+                isRunning = false,
+                isTorchOn = false,
+                torchIntensity = 0f,
+                hasFlashHardware = torchController.hasFlashHardware,
+                supportsVariableBrightness = torchController.supportsVariableBrightness,
+                maxStrengthLevel = torchController.maxStrengthLevel,
+                activeCaptureSource = ActiveCaptureSource.NONE,
+                spectrumBands = List(BeatDetector.DEFAULT_BAND_COUNT) { 0f },
+                beatsDetected = prev.beatsDetected,
+                errorState = null,
+            )
+        }
     }
 
     fun triggerTestPulse(power: Float = flashConfig.maxPower) {
@@ -173,11 +189,11 @@ class AudioBeatEngine(context: Context) {
             if (torchController.hasFlashHardware) {
                 torchController.setTorchIntensity(clamped)
             }
-            _snapshot.value = _snapshot.value.copy(isTorchOn = true, torchIntensity = clamped)
+            _snapshot.update { it.copy(isTorchOn = true, torchIntensity = clamped) }
             delay(200L)
             if (!beatDetector.isTorchHoldActive(SystemClock.elapsedRealtime())) {
                 torchController.turnOffSafely()
-                _snapshot.value = _snapshot.value.copy(isTorchOn = false, torchIntensity = 0f)
+                _snapshot.update { it.copy(isTorchOn = false, torchIntensity = 0f) }
             }
         }
     }
@@ -198,9 +214,7 @@ class AudioBeatEngine(context: Context) {
             AudioSourcePreference.AUTO -> startVisualizerCapture() || startMicrophoneCapture()
         }
         if (!ok) {
-            _snapshot.value = _snapshot.value.copy(
-                errorState = EngineError.VISUALIZER_INIT_FAILED,
-            )
+            _snapshot.update { it.copy(errorState = EngineError.VISUALIZER_INIT_FAILED) }
         }
     }
 
@@ -239,11 +253,13 @@ class AudioBeatEngine(context: Context) {
             }
 
             visualizer = audioVisualizer
-            _snapshot.value = _snapshot.value.copy(
-                isRunning = true,
-                activeCaptureSource = ActiveCaptureSource.SYSTEM_MIX,
-                errorState = null,
-            )
+            _snapshot.update {
+                it.copy(
+                    isRunning = true,
+                    activeCaptureSource = ActiveCaptureSource.SYSTEM_MIX,
+                    errorState = null,
+                )
+            }
             true
         } catch (_: Exception) {
             releaseVisualizer()
@@ -296,7 +312,6 @@ class AudioBeatEngine(context: Context) {
                     }
                 }
             } catch (_: Exception) {
-                // Ignore read cancellation during shutdown
             } finally {
                 try {
                     recorder.stop()
@@ -309,11 +324,13 @@ class AudioBeatEngine(context: Context) {
             }
         }
 
-        _snapshot.value = _snapshot.value.copy(
-            isRunning = true,
-            activeCaptureSource = ActiveCaptureSource.MICROPHONE_FALLBACK,
-            errorState = null,
-        )
+        _snapshot.update {
+            it.copy(
+                isRunning = true,
+                activeCaptureSource = ActiveCaptureSource.MICROPHONE_FALLBACK,
+                errorState = null,
+            )
+        }
         return true
     }
 
@@ -331,58 +348,71 @@ class AudioBeatEngine(context: Context) {
             nowMs = nowMs,
         )
 
-        if (source == ActiveCaptureSource.SYSTEM_MIX) {
-            if (frame.songEnergy > 0.015f) {
-                lastNonZeroVisualizerMs = nowMs
-                musicActiveSilenceSinceMs = 0L
-            }
+        if (source == ActiveCaptureSource.SYSTEM_MIX && frame.songEnergy > 0.015f) {
+            lastNonZeroVisualizerMs = nowMs
+            musicActiveSilenceSinceMs = 0L
+        }
+
+        if (frame.isBeatTriggered) {
+            binaryCycleStartMs = nowMs
         }
 
         val torchError = applyTorchOutput(
+            nowMs = nowMs,
             targetIntensity = frame.targetIntensity,
             isBeatTriggered = frame.isBeatTriggered,
         )
 
-        val current = _snapshot.value
-        _snapshot.value = current.copy(
-            isRunning = true,
-            isTorchOn = frame.shouldTorchBeOn,
-            torchIntensity = frame.targetIntensity,
-            activeCaptureSource = source,
-            bassEnergy = frame.bassEnergy,
-            songEnergy = frame.songEnergy,
-            peakEnergy = frame.peakEnergy,
-            dominantFrequencyHz = frame.dominantFrequencyHz,
-            normalizedFrequency = frame.normalizedFrequency,
-            spectrumBands = frame.spectrumBands,
-            beatsDetected = current.beatsDetected + if (frame.isBeatTriggered) 1 else 0,
-            estimatedBpm = frame.estimatedBpm,
-            errorState = torchError,
-        )
+        _snapshot.update { current ->
+            current.copy(
+                isRunning = true,
+                isTorchOn = frame.shouldTorchBeOn,
+                torchIntensity = frame.targetIntensity,
+                activeCaptureSource = source,
+                bassEnergy = frame.bassEnergy,
+                songEnergy = frame.songEnergy,
+                peakEnergy = frame.peakEnergy,
+                dominantFrequencyHz = frame.dominantFrequencyHz,
+                normalizedFrequency = frame.normalizedFrequency,
+                spectrumBands = frame.spectrumBands,
+                beatsDetected = current.beatsDetected + if (frame.isBeatTriggered) 1 else 0,
+                estimatedBpm = frame.estimatedBpm,
+                errorState = torchError,
+            )
+        }
     }
 
     private fun applyTorchOutput(
+        nowMs: Long,
         targetIntensity: Float,
         isBeatTriggered: Boolean,
     ): EngineError? {
         if (!torchController.hasFlashHardware) return null
         if (targetIntensity <= 0.01f) {
-            torchController.setTorch(false)
+            if (torchController.isTorchOn) {
+                torchController.setTorch(false)
+                lastTorchUpdateMs = nowMs
+            }
+            return null
+        }
+
+        // Throttle hardware Binder IPC to avoid saturating Camera2 HAL during smooth ramps
+        val elapsedSinceUpdate = nowMs - lastTorchUpdateMs
+        if (!isBeatTriggered && elapsedSinceUpdate < MIN_TORCH_UPDATE_INTERVAL_MS) {
             return null
         }
 
         val ok = if (torchController.supportsVariableBrightness) {
             torchController.setTorchIntensity(targetIntensity)
         } else {
-            // Binary LEDs approximate smooth high-to-low dimming using an 8-step duty cycle
-            val shouldIlluminate = if (isBeatTriggered || targetIntensity >= 0.80f) {
-                true
-            } else {
-                val activeSlots = (targetIntensity * 8f).toInt().coerceIn(1, 8)
-                (pwmStepCounter % 8) < activeSlots
-            }
+            // For binary LEDs without hardware dimming, use a camera-safe 160ms duty window
+            // so soft beats pulse briefly (~55ms) and heavy beats hold strongly (~140-160ms).
+            val phaseMs = (nowMs - binaryCycleStartMs).coerceAtLeast(0L) % BINARY_CYCLE_MS
+            val onWindowMs = (BINARY_CYCLE_MS * targetIntensity).toLong().coerceIn(50L, BINARY_CYCLE_MS)
+            val shouldIlluminate = isBeatTriggered || targetIntensity >= 0.78f || phaseMs < onWindowMs
             torchController.setTorch(shouldIlluminate)
         }
+        lastTorchUpdateMs = nowMs
         return if (!ok) EngineError.TORCH_ACCESS_FAILED else null
     }
 
@@ -390,17 +420,17 @@ class AudioBeatEngine(context: Context) {
         pulseMonitorJob?.cancel()
         pulseMonitorJob = scope.launch {
             while (isActive) {
-                delay(16L)
-                pwmStepCounter = (pwmStepCounter + 1) % 64
+                delay(20L)
                 val nowMs = SystemClock.elapsedRealtime()
                 val current = _snapshot.value
 
-                // If System Mix Visualizer(0) is dead-zero while Spotify/YouTube/TikTok music is
-                // actively playing (hardware audio offload), auto-switch to Microphone fallback.
-                if (
+                val isMusicPlaying = audioManager?.isMusicActive == true
+                if (!isMusicPlaying) {
+                    lastNonZeroVisualizerMs = nowMs
+                    musicActiveSilenceSinceMs = 0L
+                } else if (
                     flashConfig.audioSource == AudioSourcePreference.AUTO &&
-                    current.activeCaptureSource == ActiveCaptureSource.SYSTEM_MIX &&
-                    audioManager?.isMusicActive == true
+                    current.activeCaptureSource == ActiveCaptureSource.SYSTEM_MIX
                 ) {
                     if (nowMs - lastNonZeroVisualizerMs > 2_500L) {
                         if (musicActiveSilenceSinceMs == 0L) {
@@ -420,19 +450,27 @@ class AudioBeatEngine(context: Context) {
                 if (decayed <= 0.01f) {
                     if (current.isTorchOn || current.torchIntensity > 0f) {
                         torchController.turnOffSafely()
-                        _snapshot.value = current.copy(
-                            isTorchOn = false,
-                            torchIntensity = 0f,
-                            bassEnergy = current.bassEnergy * 0.65f,
-                            songEnergy = current.songEnergy * 0.65f,
-                        )
+                        _snapshot.update {
+                            it.copy(
+                                isTorchOn = false,
+                                torchIntensity = 0f,
+                                bassEnergy = it.bassEnergy * 0.65f,
+                                songEnergy = it.songEnergy * 0.65f,
+                            )
+                        }
                     }
                 } else {
-                    applyTorchOutput(targetIntensity = decayed, isBeatTriggered = false)
-                    _snapshot.value = current.copy(
-                        isTorchOn = true,
-                        torchIntensity = decayed,
+                    applyTorchOutput(
+                        nowMs = nowMs,
+                        targetIntensity = decayed,
+                        isBeatTriggered = false,
                     )
+                    _snapshot.update {
+                        it.copy(
+                            isTorchOn = true,
+                            torchIntensity = decayed,
+                        )
+                    }
                 }
             }
         }
@@ -454,5 +492,10 @@ class AudioBeatEngine(context: Context) {
         } catch (_: Exception) {
         }
         visualizer = null
+    }
+
+    companion object {
+        private const val MIN_TORCH_UPDATE_INTERVAL_MS = 35L
+        private const val BINARY_CYCLE_MS = 160L
     }
 }

@@ -22,6 +22,7 @@ import com.example.ui.theme.BeatFlashTheme
 class MainActivity : ComponentActivity() {
 
     private val viewModel: BeatFlashViewModel by viewModels()
+    private var requestedNotificationOnce = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,10 +58,11 @@ class MainActivity : ComponentActivity() {
                     onStartStopClick = {
                         if (uiState.isListening) {
                             viewModel.stopListening()
-                        } else if (hasCorePermissions() && hasNotificationPermissionOrLegacy()) {
+                        } else if (hasCorePermissions() && (hasNotificationPermissionOrLegacy() || requestedNotificationOnce)) {
                             viewModel.syncPermissions(granted = true)
                             viewModel.startListening()
                         } else {
+                            requestedNotificationOnce = true
                             permissionLauncher.launch(permissionsToRequest())
                         }
                     },
