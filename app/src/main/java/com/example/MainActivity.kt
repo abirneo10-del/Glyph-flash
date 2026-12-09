@@ -64,6 +64,11 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onSensitivityChange = viewModel::updateSensitivity,
+                    onSyncModeChange = viewModel::updateSyncMode,
+                    onFrequencyTargetChange = viewModel::updateFrequencyTarget,
+                    onMinPowerChange = viewModel::updateMinPower,
+                    onMaxPowerChange = viewModel::updateMaxPower,
+                    onResponseSpeedChange = viewModel::updateResponseSpeed,
                     onTestFlashClick = {
                         if (hasPermission(Manifest.permission.CAMERA)) {
                             viewModel.triggerTestFlash()
